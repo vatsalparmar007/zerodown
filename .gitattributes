@@ -1,0 +1,3 @@
+* text=auto
+# Scripts run on Linux; Windows CRLF line endings would break them ("bad interpreter").
+*.sh text eol=lf

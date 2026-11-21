@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Deletes everything up.sh created, in reverse dependency order. Safe to re-run.
+# The billing budget is kept (it's free and protects you) unless you pass --all.
+# Usage: bash infra/teardown.sh [--all]
+source "$(dirname "$0")/config.sh"
+
+DELETE_BUDGET=false
+if [[ "${1:-}" == "--all" ]]; then DELETE_BUDGET=true; fi
+
+read -rp "Delete all ZeroDown resources in $REGION (account $ACCOUNT_ID)? Type 'yes': " answer
+[[ "$answer" == "yes" ]] || die "Aborted."
+
+VPC=$(vpc_id)
+
+# Instances from later phases depend on the subnets and security groups. Refuse to continue
+# rather than leave a half-deleted VPC.
+if [[ -n "$VPC" ]]; then
+  running=$(aws ec2 describe-instances \
+    --filters "Name=vpc-id,Values=$VPC" "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+    --query 'Reservations[].Instances[].InstanceId' --output text | clean)
+  [[ -z "$running" ]] || die "Terminate these EC2 instances first: $running"
+fi
+
+# --- S3: --force deletes all objects first (a bucket must be empty to delete) ---
+if aws s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1; then
+  aws s3 rb "s3://$BUCKET" --force >/dev/null
+  log "Deleted bucket $BUCKET"
+fi
+
+# --- ECR: --force deletes the images too ---
+if aws ecr describe-repositories --repository-names "$ECR_REPO" >/dev/null 2>&1; then
+  aws ecr delete-repository --repository-name "$ECR_REPO" --force >/dev/null
+  log "Deleted ECR repository $ECR_REPO"
+fi
+
+# --- IAM: a role can't be deleted while it's in a profile or still has policies ---
+delete_role() { # $1 = role name (instance profile has the same name)
+  local in_profile policy
+  if aws iam get-instance-profile --instance-profile-name "$1" >/dev/null 2>&1; then
+    in_profile=$(aws iam get-instance-profile --instance-profile-name "$1" \
+      --query "InstanceProfile.Roles[?RoleName=='$1'].RoleName" --output text | clean)
+    if [[ -n "$in_profile" ]]; then
+      aws iam remove-role-from-instance-profile --instance-profile-name "$1" --role-name "$1"
+    fi
+    aws iam delete-instance-profile --instance-profile-name "$1"
+    log "Deleted instance profile $1"
+  fi
+  if aws iam get-role --role-name "$1" >/dev/null 2>&1; then
+    for policy in $(aws iam list-role-policies --role-name "$1" --query 'PolicyNames' --output text); do
+      aws iam delete-role-policy --role-name "$1" --policy-name "$policy"
+    done
+    aws iam delete-role --role-name "$1"
+    log "Deleted role $1"
+  fi
+}
+delete_role "${PROJECT}-ci-role"
+delete_role "${PROJECT}-app-role"
+
+# --- Security groups: app refers to agent, agent refers to jenkins, so delete in that order ---
+for name in app agent jenkins; do
+  sg=$(sg_id "$name")
+  if [[ -n "$sg" ]]; then
+    aws ec2 delete-security-group --group-id "$sg"
+    log "Deleted $name security group $sg"
+  fi
+done
+
+# --- Network ---
+# The S3 endpoint adds routes to both route tables, so remove it first and wait until it's gone.
+S3_EP=$(s3_endpoint_id)
+if [[ -n "$S3_EP" ]]; then
+  aws ec2 delete-vpc-endpoints --vpc-endpoint-ids "$S3_EP" >/dev/null
+  for _ in {1..20}; do
+    state=$(aws ec2 describe-vpc-endpoints --vpc-endpoint-ids "$S3_EP" \
+      --query 'VpcEndpoints[0].State' --output text 2>/dev/null | clean || true)
+    case "${state,,}" in available|pending|deleting) sleep 3 ;; *) break ;; esac
+  done
+  log "Deleted S3 gateway endpoint $S3_EP"
+fi
+for name in public private; do
+  subnet=$(subnet_id "$name")
+  if [[ -n "$subnet" ]]; then
+    aws ec2 delete-subnet --subnet-id "$subnet"
+    log "Deleted $name subnet $subnet"
+  fi
+done
+for name in public private; do
+  rtb=$(rtb_id "$name")
+  if [[ -n "$rtb" ]]; then
+    aws ec2 delete-route-table --route-table-id "$rtb"
+    log "Deleted $name route table $rtb"
+  fi
+done
+IGW=$(igw_id)
+if [[ -n "$IGW" ]]; then
+  if [[ -n "$VPC" ]]; then
+    aws ec2 detach-internet-gateway --internet-gateway-id "$IGW" --vpc-id "$VPC" 2>/dev/null || true
+  fi
+  aws ec2 delete-internet-gateway --internet-gateway-id "$IGW"
+  log "Deleted internet gateway $IGW"
+fi
+if [[ -n "$VPC" ]]; then
+  aws ec2 delete-vpc --vpc-id "$VPC"
+  log "Deleted VPC $VPC"
+fi
+
+# --- Budget ---
+if $DELETE_BUDGET && aws budgets describe-budget --account-id "$ACCOUNT_ID" --budget-name "$BUDGET_NAME" >/dev/null 2>&1; then
+  aws budgets delete-budget --account-id "$ACCOUNT_ID" --budget-name "$BUDGET_NAME"
+  log "Deleted budget $BUDGET_NAME"
+fi
+
+log "Teardown complete."
