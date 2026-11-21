@@ -177,3 +177,26 @@ added at the bottom; changed decisions are marked **Superseded by #N** rather th
   `vatsal-admin`. The Windows fixes in `config.sh` from #17 stay, since they are harmless on Linux.
 - **Why:** Same result with no long-lived credentials anywhere.
 - **Result:** `up.sh` ran successfully on 2026-11-21 in `ap-south-1` (exit code 0).
+
+## 19. Keep MongoDB Atlas as the database
+- **Date:** 2026-11-21 · **Phase:** 2
+- **Context:** The plan assumed PostgreSQL, but FinImperium uses Prisma with **MongoDB Atlas**.
+- **Decision:** The app connects to Atlas through `DATABASE_URL`. No database container runs on
+  the app server.
+- **Why:** Atlas is already set up and free (M0). Prisma on MongoDB needs a replica set, which is
+  awkward to self-host on one small EC2 instance, and the app server only has about 1 GB of RAM.
+- **Trade-off:** The database is outside AWS and outside the VPC. Phase 6 backups use `mongodump`
+  from Atlas to the S3 bucket instead of `pg_dump`.
+
+## 20. Docker image: multi-stage, standalone output, non-root, secrets at runtime only
+- **Date:** 2026-11-21 · **Phase:** 2
+- **Decision:** The FinImperium `Dockerfile` has three stages (deps → builder → runner) on
+  `node:22-alpine`, uses Next.js `output: "standalone"`, runs as user `nextjs` (uid 1001), and has
+  a Docker `HEALTHCHECK` on `/api/health`. Only the Clerk *publishable* key is a build argument,
+  because Next.js bakes `NEXT_PUBLIC_*` values into the bundle; every secret is passed when the
+  container starts. The git SHA is baked in as `APP_VERSION` and shown by `/api/health`.
+- **Why:** Small image, no secrets inside image layers, no root in the container, and the running
+  version can be checked from outside.
+- **Result:** Built and tested in CloudShell on 2026-11-21: image 325 MB, Next.js build 106 s,
+  `/api/health` HTTP 200 directly and through Nginx, container reported `healthy`, runs as uid 1001.
+- **Trade-off:** One image per Clerk instance, since the publishable key is inside the bundle.

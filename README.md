@@ -41,3 +41,14 @@ Highlights below; the full list with reasons and trade-offs is in [decisions.md]
   groups; the private subnet is reserved for a future managed database.
 - **IAM roles, not access keys**, on every EC2 instance, scoped to one ECR repo and one S3 prefix.
 - **Immutable image tags**: each image is tagged with its git commit SHA and can never be overwritten.
+
+## Containerized app (Phase 2)
+
+FinImperium is packaged as a Docker image (see its `Dockerfile`):
+
+- **Multi-stage build** on `node:22-alpine` with Next.js standalone output: 325 MB final image
+- **Non-root** container user (`nextjs`, uid 1001)
+- **Health check** at `/api/health`, which reports the git commit the container was built from
+- **No secrets in the image**: only the public Clerk key is a build argument; everything else is
+  passed when the container starts
+- `docker-compose.yml` runs the app behind **Nginx**, which only starts once the app is healthy
