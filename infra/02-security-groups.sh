@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
 # Security groups (instance firewalls) for the Jenkins controller, build agent and app server.
-# Needs MY_IP = your laptop's public IPv4. Re-run with a new MY_IP when your home IP changes:
-# old "admin-ip" rules are removed and replaced (shortcut: infra/update-my-ip.sh).
+# Needs MY_IP = the public IPv4 address(es) you work from, comma-separated, up to 5
+# (for example home Wi-Fi, office and phone hotspot): MY_IP=49.36.12.34,103.251.1.2
+# Re-running replaces the "admin-ip" rules with exactly this list.
+# To add one new IP and keep the others: MY_IP=<new IP> bash infra/update-my-ip.sh --add
 # Also opens Jenkins port 8080 to GitHub's webhook IP ranges so a push can trigger a build.
 # Set GITHUB_HOOKS=0 to skip that (then use "Poll SCM" in Jenkins instead).
 source "$(dirname "$0")/config.sh"
 
-[[ -n "${MY_IP:-}" ]] || die "Set MY_IP to your laptop's public IP (open https://checkip.amazonaws.com on the laptop)."
-[[ "$MY_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "MY_IP must look like 49.36.12.34"
+[[ -n "${MY_IP:-}" ]] || die "Set MY_IP to your public IP(s) (open https://checkip.amazonaws.com on the laptop)."
+ADMINS=()
+IFS=',' read -ra _ips <<<"${MY_IP// /}"
+for ip in "${_ips[@]}"; do
+  [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "MY_IP entries must look like 49.36.12.34 (got '$ip')"
+  ADMINS+=("${ip}/32")
+done
+(( ${#ADMINS[@]} >= 1 && ${#ADMINS[@]} <= 5 )) || die "MY_IP must list 1 to 5 addresses"
 VPC=$(vpc_id)
 [[ -n "$VPC" ]] || die "VPC not found. Run 01-network.sh first."
-ADMIN="${MY_IP}/32"
 
 ensure_sg() { # $1 = jenkins | agent | app, $2 = description. Prints the group ID.
   local id
@@ -43,17 +50,18 @@ allow() {
   fi
 }
 
-# Remove "admin-ip" rules that point at an old IP.
+# Remove "admin-ip" rules whose address is no longer in MY_IP.
 drop_stale_admin_rules() { # $1 = sg
-  local stale
-  stale=$(aws ec2 describe-security-group-rules --filters "Name=group-id,Values=$1" \
-    --query "SecurityGroupRules[?IsEgress==\`false\` && Description=='admin-ip' && CidrIpv4!='$ADMIN'].SecurityGroupRuleId" \
-    --output text | clean)
-  if [[ -n "$stale" ]]; then
-    # shellcheck disable=SC2086  # word-splitting wanted: one arg per rule ID
-    aws ec2 revoke-security-group-ingress --group-id "$1" --security-group-rule-ids $stale >/dev/null
-    log "  $1: removed old admin-ip rules"
-  fi
+  local rule cidr
+  while read -r rule cidr; do
+    [[ -n "$rule" ]] || continue
+    if ! printf '%s\n' "${ADMINS[@]}" | grep -qxF "$cidr"; then
+      aws ec2 revoke-security-group-ingress --group-id "$1" --security-group-rule-ids "$rule" >/dev/null
+      log "  $1: removed old admin-ip rule $cidr"
+    fi
+  done <<<"$(aws ec2 describe-security-group-rules --filters "Name=group-id,Values=$1" \
+    --query "SecurityGroupRules[?IsEgress==\`false\` && Description=='admin-ip'].[SecurityGroupRuleId,CidrIpv4]" \
+    --output text | clean)"
 }
 
 JENKINS_SG=$(ensure_sg jenkins "Jenkins controller: UI and SSH from admin IP")
@@ -63,8 +71,10 @@ APP_SG=$(ensure_sg app "App server: web from anywhere, SSH from admin and agent"
 for sg in "$JENKINS_SG" "$APP_SG"; do drop_stale_admin_rules "$sg"; done
 
 # Jenkins controller: only you can reach SSH and the web UI.
-allow "$JENKINS_SG" 22   "$ADMIN" admin-ip
-allow "$JENKINS_SG" 8080 "$ADMIN" admin-ip
+for a in "${ADMINS[@]}"; do
+  allow "$JENKINS_SG" 22   "$a" admin-ip
+  allow "$JENKINS_SG" 8080 "$a" admin-ip
+done
 
 # GitHub webhooks: GitHub publishes the IP ranges its webhooks come from at api.github.com/meta.
 # Only those ranges (IPv4; the VPC has no IPv6) may reach 8080, and ranges GitHub has dropped
@@ -91,7 +101,7 @@ allow "$AGENT_SG" 22 "$JENKINS_SG" from-jenkins-controller
 # App server: public website, SSH for you, and SSH from the agent for deployments.
 allow "$APP_SG" 80  0.0.0.0/0     http
 allow "$APP_SG" 443 0.0.0.0/0     https
-allow "$APP_SG" 22  "$ADMIN"      admin-ip
+for a in "${ADMINS[@]}"; do allow "$APP_SG" 22 "$a" admin-ip; done
 allow "$APP_SG" 22  "$AGENT_SG"   deploy-from-agent
 
 log "Security groups ready: jenkins=$JENKINS_SG agent=$AGENT_SG app=$APP_SG"

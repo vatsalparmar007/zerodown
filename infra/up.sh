@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Creates (or updates) all ZeroDown base infrastructure. Safe to run any number of times.
-# Usage: MY_IP=49.36.12.34 ALERT_EMAIL=you@example.com bash infra/up.sh
+# Usage: MY_IP=49.36.12.34[,103.251.1.2,...] ALERT_EMAIL=you@example.com bash infra/up.sh
 DIR="$(dirname "$0")"
 source "$DIR/config.sh"
 

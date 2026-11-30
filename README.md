@@ -21,7 +21,8 @@ MY_IP=<your laptop's public IP> ALERT_EMAIL=<you@example.com> bash infra/up.sh
 | `infra/03-iam.sh` | `zerodown-ci-role`, `zerodown-app-role` + instance profiles |
 | `infra/04-ecr.sh` | ECR repo `finimperium` (immutable tags, lifecycle policy) |
 | `infra/05-s3.sh` | Private encrypted backup bucket with expiry rules |
-| `infra/06-billing-alert.sh` | $5/month AWS Budget with email alerts |
+| `infra/06-billing-alert.sh` | $5/month AWS Budget plus a $0.60/day "left running" alert |
+| `infra/07-jenkins.sh` | Jenkins controller (t3a.small) + SSH build agent (t3a.medium) on EC2 |
 
 Delete everything: `bash infra/teardown.sh` (add `--all` to also remove the budget).
 
@@ -31,7 +32,8 @@ Day-to-day helpers:
 |---|---|
 | `infra/stop-all.sh` | You finish working: stops every ZeroDown instance so it stops costing money |
 | `infra/start-all.sh` | You start working: starts them and prints the new public IPs |
-| `infra/update-my-ip.sh` | Your home IP changed: `MY_IP=<new IP> bash infra/update-my-ip.sh` |
+| `infra/update-my-ip.sh` | Your IP changed: `MY_IP=<new IP> bash infra/update-my-ip.sh --add` |
+| `infra/jenkins-down.sh` | Permanently delete the Jenkins instances |
 
 Every script is idempotent: it finds resources by their `Name` tag and only creates what's missing.
 
@@ -52,3 +54,34 @@ FinImperium is packaged as a Docker image (see its `Dockerfile`):
 - **No secrets in the image**: only the public Clerk key is a build argument; everything else is
   passed when the container starts
 - `docker-compose.yml` runs the app behind **Nginx**, which only starts once the app is healthy
+
+## Jenkins on EC2 (Phase 3)
+
+```
+ GitHub ──webhook──▶ zerodown-jenkins (controller, 0 executors)
+                          │  SSH (ed25519 key, host key pinned)
+                          ▼
+                     zerodown-agent (label: docker linux)
+                     Java 21 · git · Docker · AWS CLI via zerodown-ci-role
+```
+
+- **Controller schedules, agent builds:** the controller runs no builds itself.
+- **No keys to copy:** the controller generates its SSH key at boot; only the public key travels (via
+  S3) to the agent, and the Jenkins credential is created from the key file on the server.
+- **No SSH key pairs for admins:** shells are opened with AWS Session Manager.
+- **Verified:** the `agent-smoke-test` job ran on the agent with Java 21, git, Docker 25 and the IAM role.
+
+## CI pipeline (Phase 4)
+
+FinImperium's `Jenkinsfile` runs on the build agent for every branch and pull request:
+
+| Stage | What happens |
+|---|---|
+| Prepare | Short commit SHA becomes the build name and image tag |
+| Lint | ESLint in a throwaway `node:22-alpine` container (errors fail the build) |
+| Build image | Multi-stage Docker build, tagged `finimperium:<sha>` |
+| Push to ECR | `main` only, using the agent's IAM role; skipped if the tag already exists |
+| Cleanup | ECR logout, image removed, workspace wiped |
+
+First run: lint 0 errors → image built (325 MB) → pushed to ECR (121 MB compressed) in about 4.5 minutes,
+and GitHub shows Jenkins' ✅ on the commit.

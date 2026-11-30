@@ -49,6 +49,9 @@ delete_role() { # $1 = role name (instance profile has the same name)
     for policy in $(aws iam list-role-policies --role-name "$1" --query 'PolicyNames' --output text); do
       aws iam delete-role-policy --role-name "$1" --policy-name "$policy"
     done
+    for arn in $(aws iam list-attached-role-policies --role-name "$1" --query 'AttachedPolicies[].PolicyArn' --output text); do
+      aws iam detach-role-policy --role-name "$1" --policy-arn "$arn"
+    done
     aws iam delete-role --role-name "$1"
     log "Deleted role $1"
   fi
@@ -105,9 +108,11 @@ if [[ -n "$VPC" ]]; then
 fi
 
 # --- Budget ---
-if $DELETE_BUDGET && aws budgets describe-budget --account-id "$ACCOUNT_ID" --budget-name "$BUDGET_NAME" >/dev/null 2>&1; then
-  aws budgets delete-budget --account-id "$ACCOUNT_ID" --budget-name "$BUDGET_NAME"
-  log "Deleted budget $BUDGET_NAME"
-fi
+for b in "$BUDGET_NAME" "$DAILY_BUDGET_NAME"; do
+  if $DELETE_BUDGET && aws budgets describe-budget --account-id "$ACCOUNT_ID" --budget-name "$b" >/dev/null 2>&1; then
+    aws budgets delete-budget --account-id "$ACCOUNT_ID" --budget-name "$b"
+    log "Deleted budget $b"
+  fi
+done
 
 log "Teardown complete."

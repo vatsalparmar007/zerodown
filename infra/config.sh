@@ -13,6 +13,8 @@ PRIVATE_SUBNET_CIDR="10.0.2.0/24"
 ECR_REPO="finimperium"
 BUDGET_NAME="${PROJECT}-monthly"
 BUDGET_USD="${BUDGET_USD:-5}"
+DAILY_BUDGET_NAME="${PROJECT}-daily"
+DAILY_BUDGET_USD="${DAILY_BUDGET_USD:-0.60}"
 
 # CloudShell sets AWS_REGION to whatever region the console is showing. Force ours.
 export AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION"
@@ -69,6 +71,12 @@ s3_endpoint_id() { # deleted/deleting endpoints are ignored
   aws ec2 describe-vpc-endpoints \
     --filters "Name=tag:Name,Values=${PROJECT}-s3-endpoint" "Name=vpc-endpoint-state,Values=pending,available" \
     --query 'VpcEndpoints[0].VpcEndpointId' --output text | clean
+}
+
+instance_id() { # $1 = Name tag. Ignores terminated instances.
+  aws ec2 describe-instances \
+    --filters "Name=tag:Name,Values=$1" "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+    --query 'Reservations[0].Instances[0].InstanceId' --output text | clean
 }
 
 sg_id() { # $1 = jenkins | agent | app

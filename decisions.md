@@ -200,3 +200,81 @@ added at the bottom; changed decisions are marked **Superseded by #N** rather th
 - **Result:** Built and tested in CloudShell on 2026-11-21: image 325 MB, Next.js build 106 s,
   `/api/health` HTTP 200 directly and through Nginx, container reported `healthy`, runs as uid 1001.
 - **Trade-off:** One image per Clerk instance, since the publishable key is inside the bundle.
+
+## 21. Session Manager instead of SSH keys for admin access
+- **Date:** 2026-11-28 · **Phase:** 3
+- **Decision:** Both instance roles have the AWS managed policy `AmazonSSMManagedInstanceCore`, and no
+  EC2 key pair is used. Admin shells are opened from the AWS console with Session Manager.
+- **Why:** No private key files to lose or leak, no need to reach port 22 from home, and every session
+  is tied to an IAM user with MFA.
+- **Trade-off:** Port 22 is still open to the admin IPs (harmless, but unused); it can be closed later.
+
+## 22. Jenkins controller + SSH build agent, controller runs no builds
+- **Date:** 2026-11-28 · **Phase:** 3
+- **Decision:** `infra/07-jenkins.sh` launches `zerodown-jenkins` (t3a.small, 15 GB) and
+  `zerodown-agent` (t3a.medium, 20 GB) on Amazon Linux 2023 with encrypted gp3 disks, IMDSv2 required
+  and `zerodown-ci-role`. Jenkins LTS (2.580.3) comes from the official `rpm-stable` repository on
+  Java 21 (Corretto). The controller has 0 executors; builds run on the agent (label `docker linux`).
+- **Key flow:** the controller creates an ed25519 key pair at boot and uploads only the public key to
+  `s3://<bucket>/jenkins-backups/`; the agent installs it as `authorized_keys`. The Jenkins credential
+  `agent-ssh-key` is created from the key file on the controller through the Script Console, so the
+  private key is never printed, copied or pasted. The agent's host key is trusted on first connect and
+  then pinned.
+- **Why:** Matches how teams run Jenkins: a small, stable controller and disposable build machines
+  that hold the Docker daemon and AWS permissions.
+- **Trade-off:** Two instances cost more than one. Both use on-demand pricing (Spot was considered and
+  rejected for simplicity and reliability while learning).
+- **Result:** Agent connected over SSH and the `agent-smoke-test` job passed on it: Java 21, git, Docker
+  25 and the `zerodown-ci-role` identity. `ecr:DescribeRepositories` was denied, as intended by least
+  privilege.
+
+## 23. Several admin IPs
+- **Date:** 2026-11-28 · **Phase:** 3
+- **Decision:** `MY_IP` accepts up to 5 comma-separated addresses. `update-my-ip.sh --add` adds the
+  current IP and keeps the others.
+- **Why:** Home, office and mobile connections have different, changing public IPs.
+- **Trade-off:** More allowed addresses means a slightly larger attack surface; Jenkins still needs a login.
+
+## 24. Daily "left running" budget alert
+- **Date:** 2026-11-28 · **Phase:** 3
+- **Decision:** Besides the $5/month budget, `zerodown-daily` emails when one day's cost goes over $0.60.
+- **Why:** A normal 2-hour work day costs about $0.20; Jenkins left running all day costs about $1.25,
+  so the alert catches forgotten instances without firing on normal use.
+- **Trade-off:** AWS updates cost data a few times a day, so the email can arrive hours later.
+
+## 25. Lint with ESLint directly (Next.js 16 removed `next lint`)
+- **Date:** 2026-11-28 · **Phase:** 4
+- **Decision:** FinImperium's `lint` script is `eslint . --ext .js,.jsx` (ESLint 8 with
+  `next/core-web-vitals`). Errors fail the pipeline; warnings are reported but allowed.
+- **Why:** `next lint` was removed in Next.js 16 and now fails. The current code has 0 errors and 8
+  warnings (unused imports, React hook dependencies), which can be cleaned up later.
+
+## 26. Pipeline: lint in a container, build, push only from main
+- **Date:** 2026-11-28 · **Phase:** 4
+- **Decision:** FinImperium's `Jenkinsfile` runs on the agent (label `docker`): Prepare (short SHA) →
+  Lint (in a throwaway `node:22-alpine` container, files owned by the jenkins user) → Build image
+  (tagged `<ECR>/finimperium:<sha>`) → Push to ECR (main only; skipped if that tag already exists) →
+  cleanup (ECR logout, remove image, prune, clean workspace). It is a multibranch job: every branch and
+  same-repo pull request gets lint and build checks; fork PRs are not built.
+- **Why:** The agent stays free of Node.js versions; CI uses the same Node as the Dockerfile. Only main
+  produces deployable images, so ECR keeps a clean history of releases.
+- **Result:** Build #1 of `main` passed in about 4.5 minutes; `finimperium:5790f22` (121 MB compressed)
+  is in ECR, and GitHub shows `continuous-integration/jenkins/branch: This commit looks good`.
+
+## 27. Clerk keys: publishable key as a build argument, secret key only at runtime
+- **Date:** 2026-11-28 · **Phase:** 4
+- **Decision:** Jenkins holds `clerk-publishable-key` (build argument, public by design) and
+  `clerk-secret-key` (only for running containers, Phase 5). The publishable key was derived on the
+  Jenkins server from the Clerk API (`/v1/domains` frontend API host) after the secret key was entered
+  by mistake in its place.
+- **Why:** Anything passed as a `NEXT_PUBLIC_*` build argument ends up in the browser bundle, so a
+  secret must never be used there.
+
+## 28. Poll GitHub every 2 minutes for now instead of webhooks
+- **Date:** 2026-11-28 · **Phase:** 4
+- **Decision:** The multibranch job scans GitHub every 2 minutes with the `github-token` credential
+  (fine-grained: FinImperium only; contents read, commit statuses read/write, pull requests read).
+- **Why:** The controller's public IP changes on every start, so a webhook URL would break. A stable
+  DuckDNS name (Phase 5) will allow switching to webhooks.
+- **Trade-off:** A build starts up to 2 minutes after a push instead of seconds; a few hundred API
+  calls per hour, far under the 5,000/hour limit.

@@ -71,3 +71,11 @@ aws iam put-role-policy --role-name "${PROJECT}-app-role" --policy-name app-perm
   ]
 }"
 log "Policy set on ${PROJECT}-app-role"
+
+# Session Manager: open a shell on an instance from the AWS console, with no SSH key and no open
+# port. AWS's managed policy gives the instance only what the SSM agent needs.
+for role in "${PROJECT}-ci-role" "${PROJECT}-app-role"; do
+  aws iam attach-role-policy --role-name "$role" \
+    --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+done
+log "Session Manager access attached to both roles"
