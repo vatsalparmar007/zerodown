@@ -270,7 +270,7 @@ added at the bottom; changed decisions are marked **Superseded by #N** rather th
 - **Why:** Anything passed as a `NEXT_PUBLIC_*` build argument ends up in the browser bundle, so a
   secret must never be used there.
 
-## 28. Poll GitHub every 2 minutes for now instead of webhooks
+## 28. Poll GitHub every 2 minutes for now instead of webhooks — **Superseded by #74**
 - **Date:** 2026-11-28 · **Phase:** 4
 - **Decision:** The multibranch job scans GitHub every 2 minutes with the `github-token` credential
   (fine-grained: FinImperium only; contents read, commit statuses read/write, pull requests read).
@@ -567,6 +567,10 @@ added at the bottom; changed decisions are marked **Superseded by #N** rather th
 - **Why:** With a global agent, a release waiting for approval would hold the only build executor and
   block every other build. Only a named user can approve, and an unanswered approval simply ends the run
   with staging updated and production unchanged.
+- **Result (2026-12-01):** Run #3 of `010ed97` stopped at the staging deploy because staging's
+  secrets were not entered yet (the check in #49 worked). Run #4, after the secrets were entered, passed
+  every stage in 3 min 38 s: staging deploy and tests, approval, production blue-green switch (new
+  version healthy in 5 s) and the Lambda alias switch to version 3.
 
 ## 60. Deploy only when the app server is running
 - **Date:** 2026-12-01 · **Phase:** 5
@@ -655,6 +659,7 @@ added at the bottom; changed decisions are marked **Superseded by #N** rather th
 - **Why:** Public IPs change on every start (#38). With a fixed name, bookmarks, the Jenkins URL,
   GitHub webhooks and HTTPS certificates keep working. Each server can only read its own name and the
   token (IAM).
+- **Names:** `finimperium.duckdns.org` (app) and `zerodown-ci.duckdns.org` (Jenkins).
 
 ## 70. HTTPS from Let's Encrypt, proved through DNS
 - **Date:** 2026-12-01 · **Phase:** 5
@@ -665,6 +670,8 @@ added at the bottom; changed decisions are marked **Superseded by #N** rather th
   internet just to prove it owns its name. Checking at boot matters because the servers are often off
   for days.
 - **Trade-off:** acme.sh keeps the DuckDNS token in its config (`/etc/acme`, root only) for renewals.
+- **Result (2026-12-01):** Both certificates were issued on the first run (issuer Let's Encrypt,
+  valid until 1 March 2027); `http://finimperium.duckdns.org/` answers 301 to HTTPS.
 
 ## 71. The app over HTTPS, without breaking internal checks
 - **Date:** 2026-12-01 · **Phase:** 5
@@ -699,6 +706,14 @@ added at the bottom; changed decisions are marked **Superseded by #N** rather th
   scan drops from every 2 minutes to once a day. (Supersedes #28 once the webhook is added.)
 - **Why:** Builds start within seconds of a push instead of up to 2 minutes later, without hundreds
   of API calls an hour. The daily scan catches anything missed while Jenkins was stopped.
+- **Why not the token:** the `github-token` credential lets Jenkins call GitHub (read code, set commit
+  statuses, read PRs); a webhook is the opposite direction, GitHub calling Jenkins. Creating webhooks
+  needs repository-admin rights, which the token deliberately does not have, so the webhook was added
+  once in the GitHub settings (2026-12-01) instead of widening the token.
+- **Result (2026-12-01):** GitHub's ping was delivered to Jenkins successfully (the first attempt
+  failed only because Jenkins was stopped). The multibranch scan interval changed from 2 minutes to
+  1 day (`config.xml` edited through Session Manager, previous file kept as `config.xml.bak-polling`).
+  #28 is now superseded.
 
 ## 75. Testing the Lambda link before the code is pushed: a separate test repository
 - **Date:** 2026-12-01 · **Phase:** 5
@@ -706,5 +721,16 @@ added at the bottom; changed decisions are marked **Superseded by #N** rather th
   built in CloudShell from the uncommitted changes and pushed to a separate ECR repository,
   `zerodown-lambda-test`. The `finimperium` repository only ever receives images built by the pipeline.
   The test repository is deleted once the pipeline has released a real build to Lambda.
+  (Done on 2026-12-01, together with Lambda version 1, which used the test image.)
 - **Result (2026-12-01):** The function URL answered `/api/health` in 3.1 s on a cold start and
   0.05 s warm; `/` in 0.9 s and `/sign-in` in 0.2 s.
+
+## 76. For now, staging uses the production database (temporary)
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** Until the project is finished, staging's `DATABASE_URL` points at the same database as
+  production. It will be switched to a separate database (for example `finimperium-staging` on the same
+  Atlas cluster) afterwards, as planned in #50.
+- **Why:** Vatsal's choice, to get the pipeline running end to end now with the database the app
+  already uses.
+- **Risk while this lasts:** anything done on staging (sign-ups, test transactions) lands in the real
+  data. The automated staging tests only read pages (#61), so the pipeline itself does not write data.

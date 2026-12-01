@@ -5,6 +5,9 @@ Jenkins, Docker, AWS (VPC, EC2, IAM, ECR, S3), Nginx and Bash.
 
 > Work in progress. Full architecture, screenshots and runbook come in a later phase.
 
+**Live:** [finimperium.duckdns.org](https://finimperium.duckdns.org) (EC2, while the servers run) ·
+[always-on link](https://txdcymaczowzu2cvvda757f4k40dhbcf.lambda-url.ap-south-1.on.aws/) (AWS Lambda)
+
 ## Base infrastructure (Phase 1)
 
 All scripts run in **AWS CloudShell**, so no access keys are needed and nothing runs on a laptop.
@@ -133,6 +136,7 @@ copy of the image.
 |---|---|---|---|
 | Deploy `5790f22` → `163cac2` | 174 | **0** | 74 answered by the old version, then 100 by the new one; deploy took 31 s |
 | Broken release (simulated) + rollback | 599 | **0** | Broken release refused after 90 s; rollback to `5790f22` with no errors |
+| Full pipeline, `010ed97` | | | CI → staging → tests → approval → production → Lambda, all green in 3 min 38 s |
 
 **Security choices:** no SSH port on the app server; Jenkins can only send the `zerodown-deploy`
 command (checked parameters) to that one server; containers run with no Linux capabilities, memory and
@@ -145,8 +149,9 @@ publishes a new Lambda version and moves the `live` alias to it (one atomic swit
 if the health check fails. Cold start about 3 s, warm responses in milliseconds.
 
 **Fixed names and HTTPS:** each server keeps its own `*.duckdns.org` name pointed at its current IP
-and renews a Let's Encrypt certificate (DNS check, so no extra port is opened). Jenkins is then only
-reachable through HTTPS, and GitHub webhooks start builds within seconds.
+and renews a Let's Encrypt certificate (DNS check, so no extra port is opened). Jenkins is only
+reachable through HTTPS (`zerodown-ci.duckdns.org`), and a GitHub webhook starts builds within seconds
+(with a daily scan as a backup).
 
 **Pipeline (FinImperium `Jenkinsfile`):**
 
