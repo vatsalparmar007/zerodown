@@ -278,3 +278,33 @@ added at the bottom; changed decisions are marked **Superseded by #N** rather th
   DuckDNS name (Phase 5) will allow switching to webhooks.
 - **Trade-off:** A build starts up to 2 minutes after a push instead of seconds; a few hundred API
   calls per hour, far under the 5,000/hour limit.
+
+## 29. Trivy for image scanning (not Docker Scout)
+- **Date:** 2026-12-01 · **Phase:** 4b
+- **Decision:** A `Security scan` stage runs Trivy on every build, before anything is pushed. The build
+  fails on any CRITICAL vulnerability that has a fix; HIGH findings are listed in a report archived with
+  the build (`reports/trivy-report.txt`).
+- **Why:** Trivy is free, open source, needs no account or login, and is widely used in CI. Docker Scout
+  would need a Docker Hub account and credential in Jenkins, and its free tier is limited.
+- **Trade-off:** Trivy downloads its vulnerability database (about 80 MB) on the first run; it is cached
+  on the agent, so later runs only fetch updates.
+
+## 30. Pin the Trivy image by digest and scan without the Docker socket
+- **Date:** 2026-12-01 · **Phase:** 4b
+- **Decision:** The pipeline runs `aquasec/trivy:0.76.2@sha256:8f6bb947…` as the jenkins user, with all
+  Linux capabilities dropped and `no-new-privileges`. The built image is exported with `docker save` and
+  scanned as a file, so the scanner container never gets `/var/run/docker.sock`.
+- **Why:** In March 2026 the Trivy project itself was compromised (CVE-2026-33634): versions 0.69.4 to
+  0.69.6 and the `latest` tag shipped malicious code. A tag can be moved; a digest cannot. A scanner with
+  the Docker socket would effectively have root on the build agent.
+- **Trade-off:** Upgrading Trivy is a deliberate change (new version and digest), not automatic.
+
+## 31. Fix the findings: upgrade Next.js and remove npm from the runtime image
+- **Date:** 2026-12-01 · **Phase:** 4b
+- **Decision:** `next` 16.1.6 → 16.4.6 (exact version) and the runtime stage deletes npm, npx and
+  corepack, because the container starts with `node server.js` and never needs them.
+- **Why:** The first scan of `finimperium:5790f22` found 31 fixable issues (4 CRITICAL, 27 HIGH): Next.js
+  had all 4 critical ones and about 14 high, sharp 3, and npm's own bundled dependencies 10. Alpine
+  packages had none.
+- **Result:** After the fix, all 29 scanned targets show 0 fixable HIGH or CRITICAL issues, the gate
+  passes, and the container answers `/api/health` and `/` with HTTP 200 (image 335 MB).

@@ -80,8 +80,21 @@ FinImperium's `Jenkinsfile` runs on the build agent for every branch and pull re
 | Prepare | Short commit SHA becomes the build name and image tag |
 | Lint | ESLint in a throwaway `node:22-alpine` container (errors fail the build) |
 | Build image | Multi-stage Docker build, tagged `finimperium:<sha>` |
+| Security scan | Trivy (pinned by digest) scans the image; a fixable CRITICAL issue fails the build |
 | Push to ECR | `main` only, using the agent's IAM role; skipped if the tag already exists |
 | Cleanup | ECR logout, image removed, workspace wiped |
 
 First run: lint 0 errors → image built (325 MB) → pushed to ECR (121 MB compressed) in about 4.5 minutes,
 and GitHub shows Jenkins' ✅ on the commit.
+
+### Security scan (Phase 4b)
+
+Every image is scanned with Trivy before it can reach ECR. The scanner is pinned by digest (after the
+March 2026 Trivy supply-chain incident), runs without root or the Docker socket, and scans an exported
+copy of the image.
+
+| | Before | After |
+|---|---|---|
+| Fixable CRITICAL | 4 | 0 |
+| Fixable HIGH | 27 | 0 |
+| Fixes | | Next.js 16.1.6 → 16.4.6, npm removed from the runtime image |
