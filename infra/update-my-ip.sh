@@ -13,7 +13,7 @@ if [[ "${1:-}" == "--add" ]]; then
   sg=$(sg_id jenkins)
   [[ -n "$sg" ]] || die "Jenkins security group not found. Run infra/up.sh first."
   current=$(aws ec2 describe-security-group-rules --filters "Name=group-id,Values=$sg" \
-    --query "SecurityGroupRules[?IsEgress==\`false\` && Description=='admin-ip' && FromPort==\`8080\`].CidrIpv4" \
+    --query "SecurityGroupRules[?IsEgress==\`false\` && Description=='admin-ip' && FromPort==\`22\`].CidrIpv4" \
     --output text | clean | tr '\t' '\n' | sed 's#/32$##' | grep -v '^$' || true)
   merged=$(printf '%s\n%s\n' "$current" "${MY_IP//,/$'\n'}" | grep -v '^$' | sort -u | paste -sd, -)
   log "Allowed IPs after adding: $merged"

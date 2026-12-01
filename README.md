@@ -23,6 +23,9 @@ MY_IP=<your laptop's public IP> ALERT_EMAIL=<you@example.com> bash infra/up.sh
 | `infra/05-s3.sh` | Private encrypted backup bucket with expiry rules |
 | `infra/06-billing-alert.sh` | $5/month AWS Budget plus a $0.60/day "left running" alert |
 | `infra/07-jenkins.sh` | Jenkins controller (t3a.small) + SSH build agent (t3a.medium) on EC2 |
+| `infra/08-app.sh` | App server (t3a.small) with Docker + Nginx, deploy files in S3, `zerodown-deploy` SSM document |
+| `infra/09-lambda.sh` | Lambda function `zerodown-web` + public URL running the same image |
+| `infra/10-https.sh` | DuckDNS names + Let's Encrypt HTTPS for the app and Jenkins (after `infra/duckdns.sh`) |
 
 Delete everything: `bash infra/teardown.sh` (add `--all` to also remove the budget).
 
@@ -34,6 +37,9 @@ Day-to-day helpers:
 | `infra/start-all.sh` | You start working: starts them and prints the new public IPs |
 | `infra/update-my-ip.sh` | Your IP changed: `MY_IP=<new IP> bash infra/update-my-ip.sh --add` |
 | `infra/jenkins-down.sh` | Permanently delete the Jenkins instances |
+| `infra/app-down.sh` | Permanently delete the app server |
+| `infra/secrets.sh <env>` | Enter the app's secrets for `prod` or `staging` (hidden prompt, stored encrypted in SSM) |
+| `infra/deploy-remote.sh <env> <tag>` | Deploy, roll back (`--rollback`) or check (`--status`) by hand |
 
 Every script is idempotent: it finds resources by their `Name` tag and only creates what's missing.
 
@@ -98,3 +104,57 @@ copy of the image.
 | Fixable CRITICAL | 4 | 0 |
 | Fixable HIGH | 27 | 0 |
 | Fixes | | Next.js 16.1.6 → 16.4.6, npm removed from the runtime image |
+
+## Zero-downtime deployment (Phase 5)
+
+```
+              ┌────────────────────────── zerodown-app (EC2) ──────────────────────────┐
+ visitors ──▶ │ Nginx :80  ──▶ prod blue  :3001  ┐  only one colour is live; a deploy   │
+              │            ╲─▶ prod green :3002  ┘  starts the other, checks it, then   │
+ admin IPs ─▶ │ Nginx :8080 ─▶ staging blue/green :3011/:3012     reloads Nginx        │
+              └─────────────────────────────▲───────────────────────────────────────────┘
+                                            │ SSM Run Command (no SSH): "deploy <sha> to <env>"
+ Jenkins: CI ─▶ staging ─▶ tests ─▶ [Approve] ─▶ production ─▶ Lambda live link (alias switch)
+```
+
+**How a release works** (`deploy/deploy.sh`):
+1. Pull the image for the commit from ECR; build the env file from SSM Parameter Store.
+2. Start it as the idle colour on a localhost-only port.
+3. **Health gate:** `/api/health` must report the exact commit SHA within 90 s. Otherwise the new
+   container is removed and users never notice (**automatic rollback**).
+4. Point Nginx at the new colour and reload. Reloads are graceful, so no request is dropped. Then check
+   through Nginx, and switch back if that fails.
+5. Drain the old colour for 15 s, then stop it. `--rollback` redeploys the previous good image the
+   same way.
+
+**Verified on AWS (2026-12-01):**
+
+| Test | Requests during the test | Failed | Outcome |
+|---|---|---|---|
+| Deploy `5790f22` → `163cac2` | 174 | **0** | 74 answered by the old version, then 100 by the new one; deploy took 31 s |
+| Broken release (simulated) + rollback | 599 | **0** | Broken release refused after 90 s; rollback to `5790f22` with no errors |
+
+**Security choices:** no SSH port on the app server; Jenkins can only send the `zerodown-deploy`
+command (checked parameters) to that one server; containers run with no Linux capabilities, memory and
+process limits, and can't reach the server's AWS credentials; secrets live encrypted in SSM and never
+pass through Jenkins.
+
+**Always-on link:** the same image runs on AWS Lambda (Lambda Web Adapter) behind a public function
+URL, so recruiters can open the app even while the EC2 servers are stopped, for about $0. A release
+publishes a new Lambda version and moves the `live` alias to it (one atomic switch), and moves it back
+if the health check fails. Cold start about 3 s, warm responses in milliseconds.
+
+**Fixed names and HTTPS:** each server keeps its own `*.duckdns.org` name pointed at its current IP
+and renews a Let's Encrypt certificate (DNS check, so no extra port is opened). Jenkins is then only
+reachable through HTTPS, and GitHub webhooks start builds within seconds.
+
+**Pipeline (FinImperium `Jenkinsfile`):**
+
+| Stage | Runs | What happens |
+|---|---|---|
+| CI: lint, build, Trivy scan, push | every branch / PR (push: `main` only) | as in Phase 4 |
+| Deploy to staging | `main`, app server running | blue-green deploy on port 8080 |
+| Staging tests | ″ | version check + key pages through Nginx |
+| Approve production | ″ | a person clicks "Deploy to production" (60 min limit, no agent held) |
+| Deploy to production | ″ | blue-green deploy on port 80, automatic rollback |
+| Update live link | ″ | Lambda version + alias switch, switched back on failure |

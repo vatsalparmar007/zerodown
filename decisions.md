@@ -308,3 +308,403 @@ added at the bottom; changed decisions are marked **Superseded by #N** rather th
   packages had none.
 - **Result:** After the fix, all 29 scanned targets show 0 fixable HIGH or CRITICAL issues, the gate
   passes, and the container answers `/api/health` and `/` with HTTP 200 (image 335 MB).
+
+## 32. Phase 5 plan: blue-green on EC2 first, an always-on Lambda link last
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** Build the original Phase 5 plan (blue-green deploys behind Nginx on an EC2 app server,
+  health-check-based automatic rollback, staging → manual approval → production) in this order:
+  (1) app server + deploy script, (2) Jenkins stages for staging, approval and production,
+  (3) DuckDNS name, HTTPS and GitHub webhooks, (4) the same image on AWS Lambda as a public link.
+- **Why:** Blue-green on EC2 shows the deployment mechanics in a form that can be explained line by
+  line. An EC2 server left on all month costs more than the $5 budget, so it runs only while working or
+  demoing, and Lambda gives recruiters a link that works at any time for about $0.
+- **Alternatives:** Plain `docker compose up` (seconds of downtime on every deploy); two servers
+  behind an Application Load Balancer (real high availability, but the load balancer alone is about
+  $16/month); canary releases (need real traffic to mean anything); ECS/Fargate or App Runner (AWS does
+  the switching, which hides the mechanics, and costs more); Kubernetes (not learned yet, too big).
+
+## 33. Real monthly cost: disks are charged while stopped; credits cover it for now
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Finding:** gp3 storage in ap-south-1 is $0.0912 per GB-month (AWS Price List API) and is charged
+  even while an instance is stopped. Jenkins (15 GB) + agent (20 GB) + app server (8 GB) = 43 GB ≈ $3.92
+  per month before anything runs. About 30 working hours a month adds about $1.90 (instance hours plus
+  $0.005/hour per public IPv4 address), so the gross total is about $5.80, slightly over the $5 target.
+  November's gross usage was $0.32 (the instances started on Nov 28).
+- **Context:** The account has $98.39 of AWS credits left, which cover these charges, so the
+  out-of-pocket cost is currently $0. The `zerodown-monthly` and `zerodown-daily` budgets have
+  "include credits" switched off, so they alert on the real (gross) cost, not on the credited $0.
+- **Decision:** Keep going and keep the app server disk at the minimum (8 GB). Options to get back
+  under $5 gross, to be chosen by Vatsal: make the build agent disposable (terminate it after each
+  session and recreate it at start, saving its 20 GB ≈ $1.82/month), or accept about $5.80 while
+  credits last.
+
+## 34. One app server for both staging and production, t3a.small
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** `zerodown-app` (t3a.small: 2 vCPU, 2 GB RAM, $0.0123/hour) runs production on port
+  80 and staging on port 8080, each with its own containers, secrets and Nginx upstream.
+- **Why:** A second server would double the disk and hourly cost for no new skill. 2 GB instead of a
+  t3a.micro's 1 GB because up to three app containers run at once (staging + production old + new)
+  during a deploy; memory pressure would slow health checks and cause false rollbacks. The difference is
+  about $0.18 for 30 hours a month.
+- **Trade-off:** Staging and production share a machine, so a runaway staging container could affect
+  production. Each container has a memory limit (#51) to contain that.
+
+## 35. App server disk: 8 GB encrypted gp3
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** 8 GB root volume, encrypted, deleted with the instance.
+- **Why:** The OS needs about 2 GB and each image about 335 MB; only images in use are kept (#52).
+  Every GB costs $0.0912/month even while stopped (#33).
+
+## 36. CPU credits in "standard" mode
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** The app server is launched with `CpuCredits=standard`.
+- **Why:** T3a instances default to "unlimited", which bills extra if the CPU stays above the
+  baseline. In standard mode the instance slows down instead of charging, so a stuck process can never
+  create a surprise bill.
+
+## 37. Containers cannot reach the server's AWS credentials (IMDS hop limit 1)
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** IMDSv2 is required and the metadata response hop limit is 1.
+- **Why:** Amazon Linux 2023 images default to a hop limit of 2, which lets Docker containers reach
+  the instance metadata service and take the server's role credentials (ECR pull, secrets read). With 1,
+  only processes on the host itself (the deploy script) get them; a compromised app container does not.
+
+## 38. Public subnet, no load balancer, NAT gateway or Elastic IP
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** The app server sits in the public subnet with an automatic public IP; only ports 80,
+  443 and (restricted) 8080 are open.
+- **Why:** A load balancer (~$16/month), NAT gateway (~$32/month) or Elastic IP ($3.65/month, charged
+  even while the server is stopped) would each break the budget. The public IP changes on every start;
+  step 3 adds a DuckDNS name that the server updates itself.
+
+## 39. No SSH on the app server
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** The app security group has no port 22 rule (the old admin and agent SSH rules were
+  removed) and the server has no key pair. Admin shells use Session Manager; deploys use SSM Run
+  Command (#40).
+- **Why:** No open SSH port means nothing to brute-force and no private key to leak or rotate.
+  Every Session Manager session and Run Command is logged by AWS. (Extends #21.)
+
+## 40. Deploys run through a custom SSM document, not SSH or a generic shell command
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** The `zerodown-deploy` SSM document is the only command the CI role may send, and only
+  to the instance tagged `Name=zerodown-app`. It takes three checked parameters (environment
+  `prod|staging`, an image tag that must look like a commit SHA or `--rollback`/`--status`, and an
+  option from a fixed list), downloads `deploy.sh` from S3 and runs it.
+- **Why:** With the generic `AWS-RunShellScript`, anyone who controlled a Jenkins build could run any
+  command as root on the server. With this document, Jenkins can only ask for "deploy tag X to staging".
+  Only admins (CloudShell) can write `s3://…/deploy/`, so Jenkins cannot change what the script does.
+- **Trade-off:** Changing the deploy script means re-running `infra/08-app.sh` to upload it.
+
+## 41. Nginx runs on the host, with its own main config
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** Nginx is installed from Amazon Linux packages and managed by systemd. ZeroDown ships
+  `nginx.conf` (replacing the default, whose built-in port-80 site would clash) and `zerodown.conf`.
+  The access log records `upstream=` (which colour served each request); `server_tokens off`;
+  `X-Content-Type-Options` and `Referrer-Policy` headers on every response.
+- **Why:** On the host, Nginx survives any container change, reloads with one command and is easy to
+  give a certificate in step 3. The upstream log field is the evidence in the zero-downtime test.
+- **Later:** HSTS once HTTPS exists (step 3). Rate limiting stays in the app (Arcjet).
+
+## 42. Blue-green layout on one server
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** Each environment has two container slots: production blue on 127.0.0.1:3001 and
+  green on :3002; staging blue :3011 and green :3012. Nginx reads the live port from
+  `/etc/nginx/zerodown/<env>.upstream`. A deploy starts the idle colour, checks it, rewrites that one
+  line and runs `systemctl reload nginx`.
+- **Why:** A reload is graceful: Nginx starts new workers with the new upstream while old workers
+  finish the requests they already have, so no request is dropped. Binding app ports to 127.0.0.1 means
+  only Nginx can reach the containers.
+- **Result (2026-12-01):** While `5790f22` was replaced by `163cac2`, a client sent a request every
+  0.2 seconds from outside AWS: 174 requests, **0 failed**; 74 were answered by the old version, then 100
+  by the new one. The new container was healthy 2 seconds after start; the whole deploy took 31 seconds.
+
+## 43. Plain `docker run` on the server; Compose stays for local development
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** `deploy.sh` starts containers with `docker run`; `docker-compose.yml` in FinImperium
+  stays the way to run the app on a laptop.
+- **Why:** Blue-green needs two copies of the same service with different names and ports, switched
+  one at a time. That is clearer as a few explicit commands than as two Compose projects.
+
+## 44. Health gate: the new container must report the expected version
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** After starting the new colour, `deploy.sh` polls `http://127.0.0.1:<port>/api/health`
+  every 2 seconds for up to 90 seconds, and passes only if the JSON `version` equals the image tag (the
+  commit SHA baked in at build time). If it never passes, or the container exits, the new container is
+  removed and the deploy fails. Live traffic was never moved, so users see nothing.
+- **Why:** Checking the version, not just "HTTP 200", proves the right build is running. Polling the
+  endpoint directly is faster than waiting for Docker's own HEALTHCHECK interval (15 s).
+- **Limit:** `/api/health` does not touch the database on purpose (it must stay fast), so a wrong
+  database URL is not caught here. A smoke test in step 2 will cover pages that use the database.
+
+## 45. Check through Nginx after the switch, and switch back if it fails
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** After the reload, `deploy.sh` checks `/api/health` through Nginx's own port for up to
+  10 seconds. If Nginx is not serving the new version, the upstream is pointed back to the old colour,
+  Nginx reloads again and the new container is removed.
+- **Why:** It catches mistakes between Nginx and the container (wrong port, bad config) that the
+  direct health check cannot see.
+
+## 46. Drain 15 seconds, then stop the old colour (stop, not remove)
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** After a successful switch, wait 15 seconds, then `docker stop -t 30` the old
+  container. It stays on disk, stopped, until the next deploy reuses that colour.
+- **Why:** The pause lets requests that started before the switch finish. `-t 30` gives Node.js 30
+  seconds to shut down cleanly after SIGTERM. Keeping the stopped container keeps its logs readable for
+  debugging.
+
+## 47. Rollback = redeploy the previous good image through the same checks
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** `deploy.sh <env> --rollback` reads `/opt/zerodown/<env>/history` and deploys the
+  last good tag before the current one, using exactly the same steps (pull, health gate, switch, verify).
+- **Why:** One code path to trust. A rollback is just a deploy of a known-good image, so it is
+  zero-downtime too and cannot skip the health check.
+- **Note:** Running `--rollback` twice toggles between the last two good versions.
+
+## 48. One deploy per environment at a time
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** `deploy.sh` takes a lock (`flock`) on `/opt/zerodown/<env>/.lock`; a second deploy
+  of the same environment fails immediately. Jenkins also uses `disableConcurrentBuilds()`.
+- **Why:** Two deploys racing would both pick the same idle colour and fight over the Nginx upstream.
+
+## 49. Runtime secrets in SSM Parameter Store, typed in by Vatsal
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** Secrets live as encrypted SecureString parameters `/zerodown/<env>/<NAME>` (standard
+  tier, AWS-managed key: free). Vatsal enters them with `infra/secrets.sh <env>` in CloudShell, which
+  reads each value at a hidden prompt and hands it to the AWS CLI through a private temporary file
+  (mode 600, deleted right away), so it is not echoed, not in shell history and not on a command line
+  where other processes could see it. At each deploy `deploy.sh` writes them to a root-only env file
+  (mode 600) for `docker run --env-file`. A deploy fails if `DATABASE_URL` or `CLERK_SECRET_KEY` is
+  missing, unless `--allow-missing-secrets` is passed for a smoke test.
+- **Why:** Secrets stay out of the image, the repository and Jenkins; access is controlled by IAM
+  (only the app role can read them) and every read is logged in CloudTrail.
+- **Trade-off:** The values are visible to root on the server (env file, `docker inspect`). That is
+  accepted: root on the server can read the app's memory anyway.
+
+## 50. Staging: own database, restricted port, same Clerk test instance
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** Staging is served on port 8080, which the security group opens only to admin IPs and
+  the build agent (for automated tests). It sends `X-Robots-Tag: noindex`. Its `DATABASE_URL` should
+  use a separate database name on the same Atlas cluster (for example `finimperium-staging`). It uses the
+  same Clerk test instance as production.
+- **Why:** Staging should behave like production but must never change real data, and it should not
+  be public or show up in search results. A second Clerk instance would add setup for no benefit while
+  production is also on a test instance.
+
+## 51. Container hardening on the server
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** Every app container runs with `--cap-drop ALL`, `--security-opt no-new-privileges`,
+  `--memory 512m`, `--pids-limit 256`, log rotation (10 MB × 3) and ports bound to 127.0.0.1, on top of
+  the image's non-root user (#20).
+- **Why:** If the app were compromised, the container has no Linux capabilities, cannot gain
+  privileges, cannot fork-bomb or eat all memory, and is not reachable except through Nginx.
+- **Later:** A read-only root filesystem needs testing with Next.js's cache folder first.
+
+## 52. Keep only images in use on the server
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** After each deploy, `docker image prune -af` removes every image no container uses.
+- **Why:** The 8 GB disk stays small. A rollback pulls its image from ECR again, which takes seconds
+  inside the same region. ECR keeps the 10 most recent images (#10), so a rollback can go back
+  up to 10 builds.
+
+## 53. A "simulate failure" switch for demonstrating the safety net
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** `--simulate-failure` starts the new container with `sleep` instead of the app, so the
+  health gate fails on purpose.
+- **Why:** Automatic rollback is the most important promise of the project, so it must be easy to
+  show in a demo and to re-test after every change to the script. The option is on a fixed list in the
+  SSM document and does nothing to the live version.
+- **Result (2026-12-01):** A simulated broken release was refused after the 90-second health window
+  and production kept serving `163cac2`; then `--rollback` switched production back to `5790f22`.
+  599 requests during both, **0 failed**.
+
+## 54. 1 GB swap on the app server
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** A 1 GB swap file is created at first boot.
+- **Why:** A safety margin for the moments when two versions of the app run side by side, so the
+  kernel slows down instead of killing a container.
+
+## 55. Everything comes back after a stop/start
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** Live containers use `--restart unless-stopped`, Nginx and Docker are enabled in
+  systemd, and the live colour, history and upstream files are kept on disk.
+- **Why:** The server is stopped whenever work ends (#33). After a start, the last good version is
+  serving again without a new deploy; the old, stopped colour stays stopped.
+
+## 56. Deploy files belong to the ZeroDown repo and are delivered through S3
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** `deploy/deploy.sh`, the Nginx configs and the SSM document live in the ZeroDown
+  (infrastructure) repo. `infra/08-app.sh` uploads them to `s3://…/deploy/`; the server downloads
+  `deploy.sh` at every deploy and the Nginx configs are synced by `deploy.sh` itself.
+- **Why:** The app repo describes how to build the app; the infrastructure repo describes how to run
+  it. Fetching at deploy time means the server always runs the reviewed version, without rebuilding it.
+
+## 57. The health check skips the login middleware
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** FinImperium's Clerk middleware no longer runs for `/api/health` (it is excluded from the
+  middleware matcher).
+- **Why:** Found by the first deploy test: without a Clerk secret key the middleware threw an error on
+  every request, so `/api/health` answered 500 and the health gate (correctly) refused the release. A
+  health check must say "this container can serve requests"; if it depended on Clerk, a Clerk outage
+  would block every deploy and roll back healthy releases.
+
+## 58. Smoke tests without real secrets use an obviously fake Clerk key
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** With `--allow-missing-secrets` (or `--simulate-failure`), `deploy.sh` adds
+  `CLERK_SECRET_KEY=sk_test_smoke_test_placeholder_not_a_real_key` if the real one is missing. Jenkins
+  has a `SMOKE_TEST_WITHOUT_SECRETS` parameter (default off) that passes this option.
+- **Why:** It lets the whole pipeline be tested before Vatsal has entered the real secrets. Sign-in
+  cannot work with the fake key, and the name says so; normal deploys still refuse to run without the
+  real secrets (#49).
+
+## 59. Pipeline layout: CI on the agent, approval without an agent
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** The Jenkinsfile has no global agent. A `CI` stage group (Prepare, Lint, Build, Security
+  scan, Push) runs on the agent with a 30-minute limit and cleans up after itself. Then, on `main` only:
+  Find app server → Deploy to staging → Staging tests → Approve production → Deploy to production →
+  Update live link. The approval stage has no agent and waits up to 60 minutes for user `admin`; the
+  whole run is limited to 90 minutes.
+- **Why:** With a global agent, a release waiting for approval would hold the only build executor and
+  block every other build. Only a named user can approve, and an unanswered approval simply ends the run
+  with staging updated and production unchanged.
+
+## 60. Deploy only when the app server is running
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** "Find app server" looks for a running `zerodown-app`. If it is stopped, the deploy
+  stages are skipped and the build stays green; the image is in ECR and can be released later with
+  "Build Now" on the `main` branch.
+- **Why:** The server is stopped most of the time to save money (#33). Failing every build while it is
+  off would make the pipeline red for no real problem.
+
+## 61. Staging tests before anyone is asked to approve
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** After the staging deploy, the agent checks through staging's port that `/api/health`
+  reports the exact commit SHA, and that `/`, `/sign-in` and `/nginx-health` answer 2xx/3xx.
+- **Why:** The person approving production should only be asked about a release that already works on
+  staging. The page checks go through Nginx and the app's real routes, which the health check alone
+  does not (#44).
+
+## 62. The always-on link: the same image on AWS Lambda
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** The FinImperium image includes the AWS Lambda Web Adapter 1.1.0 (copied from
+  `public.ecr.aws/awsguru/aws-lambda-adapter`, pinned by digest `sha256:17cfd08e…`), with
+  `AWS_LWA_PORT=3000` and `AWS_LWA_READINESS_CHECK_PATH=/api/health`. Lambda function `zerodown-web`
+  runs that exact image from ECR.
+- **Why:** One image for EC2 and Lambda means the link recruiters open runs exactly what passed the
+  scan, staging and approval. Outside Lambda the adapter is never started, so it changes nothing on EC2.
+  Lambda costs nothing while idle and the free tier covers about 400,000 one-second requests a month.
+- **Trade-off:** The first visit after a quiet period waits a few seconds while Lambda starts the
+  container (cold start).
+
+## 63. Next.js cache in /tmp
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** In the image, `.next/cache` is a link to `/tmp/next-cache`, and the start command
+  creates that folder before starting `node server.js`.
+- **Why:** On Lambda only `/tmp` is writable. The same change is the first step towards a read-only
+  root filesystem on EC2 (#51 "Later").
+
+## 64. Lambda settings
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** 1024 MB memory, 30-second timeout, x86_64, no VPC; logs go to
+  `/aws/lambda/zerodown-web` and are kept 7 days; the execution role can only write those logs.
+- **Why:** Next.js needs about 1 GB to start quickly (Lambda gives CPU in proportion to memory).
+  Outside a VPC the function reaches MongoDB Atlas and Clerk directly without a NAT gateway (#5).
+  CloudWatch keeps logs forever by default, which slowly costs money.
+
+## 65. Lambda releases switch an alias, and switch back on failure
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** The public function URL serves the alias `live`. A release updates the code, publishes
+  a numbered version, moves `live` to it, and checks `/api/health` for the new SHA; if that fails, `live`
+  is moved back to the previous version. This happens in the pipeline's last stage, only after the
+  production approval.
+- **Why:** It is the Lambda version of blue-green: versions are immutable, and moving an alias is one
+  atomic change, so visitors get either the old or the new version, never a broken mix.
+
+## 66. Lambda secrets are copied by an admin script, not by Jenkins
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** `infra/09-lambda.sh` (run in CloudShell) copies production's secrets from SSM into the
+  function's environment, which Lambda encrypts at rest. The CI role can update the code and alias but
+  cannot read secrets or change the configuration.
+- **Why:** Same rule as on EC2 (#49): Jenkins never sees secrets. After changing secrets with
+  `infra/secrets.sh prod`, re-run `09-lambda.sh` once.
+- **Trade-off:** Secrets in Lambda's environment are visible to anyone with
+  `lambda:GetFunctionConfiguration` in the account (only the admin user).
+
+## 67. Public function URL, protected by budgets
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** The function URL has auth type `NONE`, like any public website. Cost protection comes
+  from the existing budgets (#12, #24) and the app's own rate limiting (Arcjet).
+- **Why:** Visitors must not need AWS credentials. A flood of requests would cost about $0.20 per
+  million requests plus compute; the daily $0.60 budget alert would report it within a day.
+- **Also:** This (new) account allows 10 concurrent Lambda executions in total, which caps how fast
+  a flood can spend money. Reserved concurrency cannot be set below that account limit.
+
+## 68. The Lambda link is released only after production
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** The Lambda update is the pipeline's last stage and runs only after the production
+  approval and a successful production deploy.
+- **Why:** The link is public too, so it must get the same checks (scan, staging, approval) as
+  production. When the app server is off, nothing is released anywhere (#60).
+
+## 69. Fixed names from DuckDNS, kept up to date by the servers themselves
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** The app server and Jenkins each get a free `<name>.duckdns.org` name. The names and
+  the DuckDNS token live in SSM (`/zerodown/duckdns/*`, the token encrypted; entered with
+  `infra/duckdns.sh` at a hidden prompt). A systemd timer on each server reads its public IP from the
+  instance metadata and updates DuckDNS 30 seconds after boot and every 5 minutes.
+- **Why:** Public IPs change on every start (#38). With a fixed name, bookmarks, the Jenkins URL,
+  GitHub webhooks and HTTPS certificates keep working. Each server can only read its own name and the
+  token (IAM).
+
+## 70. HTTPS from Let's Encrypt, proved through DNS
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** `acme.sh` (pinned to release tag 3.1.6) gets an ECDSA P-256 certificate from Let's
+  Encrypt using the DNS check: it puts a TXT record on the DuckDNS name through DuckDNS's API. Renewal
+  runs 5 minutes after every boot and daily (certificates last 90 days; renewal starts after 60).
+- **Why:** The DNS check needs no open port, so Jenkins does not have to be reachable from the whole
+  internet just to prove it owns its name. Checking at boot matters because the servers are often off
+  for days.
+- **Trade-off:** acme.sh keeps the DuckDNS token in its config (`/etc/acme`, root only) for renewals.
+
+## 71. The app over HTTPS, without breaking internal checks
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** Nginx serves production on 443 for the DuckDNS name (TLS 1.2/1.3, HSTS for one year)
+  and redirects plain-HTTP requests *for that name* to HTTPS. Requests to the server's IP address on
+  port 80 are still served directly.
+- **Why:** Visitors always end up on HTTPS, while the deploy script and the Jenkins tests (which use
+  the IP) keep working without certificates.
+
+## 72. One Nginx site definition for HTTP and HTTPS; a bad config is never left behind
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** The locations for production and staging live in `/etc/nginx/snippets/*-site.snippet`
+  and are included by both the HTTP and the HTTPS server. `zerodown.conf` includes
+  `/etc/nginx/zerodown/tls-*.conf`, which exists only after HTTPS is set up. When `deploy.sh` syncs a
+  new config and `nginx -t` fails, it puts the previous files back and stops before deploying.
+- **Why:** No duplicated rules that drift apart, and a typo in a config change can never take the
+  site down. (Both configurations were checked with `nginx -t` before use.)
+
+## 73. Jenkins behind Nginx on HTTPS only
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** After HTTPS setup, Nginx on the controller serves Jenkins at
+  `https://<ci name>.duckdns.org`, Jenkins itself listens only on 127.0.0.1:8080, its URL setting is the
+  HTTPS name, and the security group switches from port 8080 to 443 (admin IPs and GitHub's webhook
+  ranges). The SSM parameter `/zerodown/duckdns/ci` tells `02-security-groups.sh` which port to open.
+- **Why:** The Jenkins password and session no longer cross the internet unencrypted. Because the
+  login cookie belongs to the name, not the IP, signing in survives server restarts.
+
+## 74. GitHub webhooks, with a daily scan as a safety net
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** With a stable HTTPS name, GitHub sends a webhook to
+  `https://<ci name>.duckdns.org/github-webhook/` on every push, and the multibranch job's periodic
+  scan drops from every 2 minutes to once a day. (Supersedes #28 once the webhook is added.)
+- **Why:** Builds start within seconds of a push instead of up to 2 minutes later, without hundreds
+  of API calls an hour. The daily scan catches anything missed while Jenkins was stopped.
+
+## 75. Testing the Lambda link before the code is pushed: a separate test repository
+- **Date:** 2026-12-01 · **Phase:** 5
+- **Decision:** To test the Lambda setup before the FinImperium changes were pushed, the image was
+  built in CloudShell from the uncommitted changes and pushed to a separate ECR repository,
+  `zerodown-lambda-test`. The `finimperium` repository only ever receives images built by the pipeline.
+  The test repository is deleted once the pipeline has released a real build to Lambda.
+- **Result (2026-12-01):** The function URL answered `/api/health` in 3.1 s on a cold start and
+  0.05 s warm; `/` in 0.9 s and `/sign-in` in 0.2 s.

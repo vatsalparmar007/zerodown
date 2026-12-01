@@ -1,0 +1,38 @@
+# Shared by the HTTP and HTTPS staging servers (decisions.md #41, #69).
+client_max_body_size 6m;   # receipt uploads (the app's limit is 5 MB)
+
+gzip on;
+gzip_types text/plain text/css application/json application/javascript image/svg+xml;
+
+add_header X-Content-Type-Options "nosniff" always;
+add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+add_header X-Robots-Tag "noindex, nofollow" always;   # keep staging out of search engines
+
+# Nginx's own liveness check (does not touch the app).
+location = /nginx-health {
+    access_log off;
+    default_type text/plain;
+    return 200 "ok\n";
+}
+
+location / {
+    proxy_pass http://finimperium_staging;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 60s;
+}
+
+# Built JS/CSS files have content hashes in their names, so browsers may cache them for a year.
+# (add_header here replaces the server-level ones, so they are repeated.)
+location /_next/static/ {
+    proxy_pass http://finimperium_staging;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    add_header Cache-Control "public, max-age=31536000, immutable";
+    add_header X-Content-Type-Options "nosniff" always;
+}

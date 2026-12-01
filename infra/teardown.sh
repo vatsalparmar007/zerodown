@@ -33,6 +33,28 @@ if aws ecr describe-repositories --repository-names "$ECR_REPO" >/dev/null 2>&1;
   log "Deleted ECR repository $ECR_REPO"
 fi
 
+# --- Lambda live link (Phase 5) ---
+if aws lambda get-function --function-name "${PROJECT}-web" >/dev/null 2>&1; then
+  aws lambda delete-function --function-name "${PROJECT}-web"
+  log "Deleted Lambda function ${PROJECT}-web"
+fi
+aws logs delete-log-group --log-group-name "/aws/lambda/${PROJECT}-web" 2>/dev/null || true
+if aws ecr describe-repositories --repository-names "${PROJECT}-lambda-test" >/dev/null 2>&1; then
+  aws ecr delete-repository --repository-name "${PROJECT}-lambda-test" --force >/dev/null
+  log "Deleted ECR repository ${PROJECT}-lambda-test"
+fi
+
+# --- SSM: deploy document and app secrets (Phase 5) ---
+if aws ssm describe-document --name "${PROJECT}-deploy" >/dev/null 2>&1; then
+  aws ssm delete-document --name "${PROJECT}-deploy"
+  log "Deleted SSM document ${PROJECT}-deploy"
+fi
+for p in $(aws ssm get-parameters-by-path --path "/${PROJECT}/" --recursive \
+             --query 'Parameters[].Name' --output text | clean); do
+  aws ssm delete-parameter --name "$p"
+  log "Deleted parameter $p"
+done
+
 # --- IAM: a role can't be deleted while it's in a profile or still has policies ---
 delete_role() { # $1 = role name (instance profile has the same name)
   local in_profile policy
@@ -58,6 +80,7 @@ delete_role() { # $1 = role name (instance profile has the same name)
 }
 delete_role "${PROJECT}-ci-role"
 delete_role "${PROJECT}-app-role"
+delete_role "${PROJECT}-lambda-role"
 
 # --- Security groups: app refers to agent, agent refers to jenkins, so delete in that order ---
 for name in app agent jenkins; do

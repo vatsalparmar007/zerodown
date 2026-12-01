@@ -4,7 +4,8 @@
 # (for example home Wi-Fi, office and phone hotspot): MY_IP=49.36.12.34,103.251.1.2
 # Re-running replaces the "admin-ip" rules with exactly this list.
 # To add one new IP and keep the others: MY_IP=<new IP> bash infra/update-my-ip.sh --add
-# Also opens Jenkins port 8080 to GitHub's webhook IP ranges so a push can trigger a build.
+# Also opens the Jenkins web port (8080, or 443 once HTTPS is set up) to GitHub's webhook IP ranges
+# so a push can trigger a build.
 # Set GITHUB_HOOKS=0 to skip that (then use "Poll SCM" in Jenkins instead).
 source "$(dirname "$0")/config.sh"
 
@@ -66,18 +67,33 @@ drop_stale_admin_rules() { # $1 = sg
 
 JENKINS_SG=$(ensure_sg jenkins "Jenkins controller: UI and SSH from admin IP")
 AGENT_SG=$(ensure_sg agent "Jenkins build agent: SSH from controller only")
+# (The app group's description still mentions SSH: AWS cannot edit a description, and SSH is gone.)
 APP_SG=$(ensure_sg app "App server: web from anywhere, SSH from admin and agent")
 
 for sg in "$JENKINS_SG" "$APP_SG"; do drop_stale_admin_rules "$sg"; done
 
+# Jenkins web port: 8080 until Jenkins has a DuckDNS name; then 443 (HTTPS through Nginx), and
+# Jenkins itself only listens on 127.0.0.1 (decision #73). The SSM parameter marks the switch.
+if aws ssm get-parameter --name "/${PROJECT}/duckdns/ci" >/dev/null 2>&1; then
+  WEB_PORT=443; OLD_PORT=8080
+else
+  WEB_PORT=8080; OLD_PORT=443
+fi
+for rule in $(aws ec2 describe-security-group-rules --filters "Name=group-id,Values=$JENKINS_SG" \
+    --query "SecurityGroupRules[?IsEgress==\`false\` && FromPort==\`$OLD_PORT\`].SecurityGroupRuleId" \
+    --output text | clean); do
+  aws ec2 revoke-security-group-ingress --group-id "$JENKINS_SG" --security-group-rule-ids "$rule" >/dev/null
+  log "  $JENKINS_SG: removed old port $OLD_PORT rule $rule"
+done
+
 # Jenkins controller: only you can reach SSH and the web UI.
 for a in "${ADMINS[@]}"; do
-  allow "$JENKINS_SG" 22   "$a" admin-ip
-  allow "$JENKINS_SG" 8080 "$a" admin-ip
+  allow "$JENKINS_SG" 22          "$a" admin-ip
+  allow "$JENKINS_SG" "$WEB_PORT" "$a" admin-ip
 done
 
 # GitHub webhooks: GitHub publishes the IP ranges its webhooks come from at api.github.com/meta.
-# Only those ranges (IPv4; the VPC has no IPv6) may reach 8080, and ranges GitHub has dropped
+# Only those ranges (IPv4; the VPC has no IPv6) may reach the web port, and ranges GitHub has dropped
 # since the last run are removed. Re-run this script now and then to stay in sync.
 if [[ "${GITHUB_HOOKS:-1}" == "1" ]]; then
   HOOK_CIDRS=$(curl -fsS https://api.github.com/meta | jq -r '.hooks[] | select(contains(":") | not)' | tr -d '\r') \
@@ -92,16 +108,27 @@ if [[ "${GITHUB_HOOKS:-1}" == "1" ]]; then
       log "  $JENKINS_SG: removed old github-hooks rule $cidr"
     fi
   done <<<"$existing"
-  for cidr in $HOOK_CIDRS; do allow "$JENKINS_SG" 8080 "$cidr" github-hooks; done
+  for cidr in $HOOK_CIDRS; do allow "$JENKINS_SG" "$WEB_PORT" "$cidr" github-hooks; done
 fi
 
 # Build agent: nothing from the internet. Only the controller may SSH in (to launch builds).
 allow "$AGENT_SG" 22 "$JENKINS_SG" from-jenkins-controller
 
-# App server: public website, SSH for you, and SSH from the agent for deployments.
-allow "$APP_SG" 80  0.0.0.0/0     http
-allow "$APP_SG" 443 0.0.0.0/0     https
-for a in "${ADMINS[@]}"; do allow "$APP_SG" 22 "$a" admin-ip; done
-allow "$APP_SG" 22  "$AGENT_SG"   deploy-from-agent
+# App server: the public website on 80/443. Staging (8080) only for you and the build agent,
+# which runs the staging tests. No SSH at all: deploys use SSM Run Command and admin shells use
+# Session Manager (decisions #39, #40, #50).
+allow "$APP_SG" 80   0.0.0.0/0   http
+allow "$APP_SG" 443  0.0.0.0/0   https
+for a in "${ADMINS[@]}"; do allow "$APP_SG" 8080 "$a" admin-ip; done
+allow "$APP_SG" 8080 "$AGENT_SG" staging-tests-from-agent
+
+# Remove the SSH rules earlier versions of this script created on the app server.
+ssh_rules=$(aws ec2 describe-security-group-rules --filters "Name=group-id,Values=$APP_SG" \
+  --query "SecurityGroupRules[?IsEgress==\`false\` && FromPort==\`22\`].SecurityGroupRuleId" \
+  --output text | clean)
+for rule in $ssh_rules; do
+  aws ec2 revoke-security-group-ingress --group-id "$APP_SG" --security-group-rule-ids "$rule" >/dev/null
+  log "  $APP_SG: removed SSH rule $rule"
+done
 
 log "Security groups ready: jenkins=$JENKINS_SG agent=$AGENT_SG app=$APP_SG"

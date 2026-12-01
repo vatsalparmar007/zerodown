@@ -1,0 +1,38 @@
+{
+  "schemaVersion": "2.2",
+  "description": "ZeroDown: blue-green deploy of FinImperium on the app server. Runs only deploy.sh, with checked parameters.",
+  "parameters": {
+    "Environment": {
+      "type": "String",
+      "description": "Which environment to deploy",
+      "allowedValues": ["prod", "staging"]
+    },
+    "Action": {
+      "type": "String",
+      "description": "Image tag (git commit SHA), --rollback or --status",
+      "allowedPattern": "^([0-9a-f]{7,40}|--rollback|--status)$"
+    },
+    "Option": {
+      "type": "String",
+      "description": "Extra option for deploy.sh",
+      "default": "none",
+      "allowedValues": ["none", "--simulate-failure", "--allow-missing-secrets"]
+    }
+  },
+  "mainSteps": [
+    {
+      "action": "aws:runShellScript",
+      "name": "deploy",
+      "inputs": {
+        "timeoutSeconds": "600",
+        "runCommand": [
+          "set -euo pipefail",
+          ". /opt/zerodown/config",
+          "aws s3 cp \"s3://$BUCKET/deploy/deploy.sh\" /opt/zerodown/bin/deploy.sh --quiet --region \"$REGION\"",
+          "chmod 700 /opt/zerodown/bin/deploy.sh",
+          "/opt/zerodown/bin/deploy.sh {{ Environment }} {{ Action }} {{ Option }}"
+        ]
+      }
+    }
+  ]
+}
