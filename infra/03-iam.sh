@@ -12,6 +12,7 @@ BUCKET_ARN="arn:aws:s3:::${BUCKET}"
 DOC_ARN="arn:aws:ssm:${REGION}:${ACCOUNT_ID}:document/${PROJECT}-deploy"
 PARAM_ARN="arn:aws:ssm:${REGION}:${ACCOUNT_ID}:parameter/${PROJECT}"
 LAMBDA_ARN="arn:aws:lambda:${REGION}:${ACCOUNT_ID}:function:${PROJECT}-web"
+TOPIC_ARN="arn:aws:sns:${REGION}:${ACCOUNT_ID}:${PROJECT}-alerts"
 
 # Trust policy: WHO may assume the role. Here: the EC2 service, on behalf of an instance.
 TRUST='{
@@ -68,7 +69,8 @@ aws iam put-role-policy --role-name "${PROJECT}-ci-role" --policy-name ci-permis
         \"lambda:GetFunctionConfiguration\", \"lambda:GetAlias\", \"lambda:UpdateAlias\",
         \"lambda:GetFunctionUrlConfig\"]},
     {\"Sid\": \"DuckDnsForJenkinsName\", \"Effect\": \"Allow\", \"Action\": \"ssm:GetParameter\",
-      \"Resource\": [\"$PARAM_ARN/duckdns/ci\", \"$PARAM_ARN/duckdns/token\"]}
+      \"Resource\": [\"$PARAM_ARN/duckdns/ci\", \"$PARAM_ARN/duckdns/token\"]},
+    {\"Sid\": \"DiskAlerts\", \"Effect\": \"Allow\", \"Action\": \"sns:Publish\", \"Resource\": \"$TOPIC_ARN\"}
   ]
 }"
 log "Policy set on ${PROJECT}-ci-role"
@@ -91,7 +93,8 @@ aws iam put-role-policy --role-name "${PROJECT}-app-role" --policy-name app-perm
     {\"Sid\": \"AppSecretsRead\", \"Effect\": \"Allow\",
       \"Action\": [\"ssm:GetParametersByPath\", \"ssm:GetParameters\", \"ssm:GetParameter\"],
       \"Resource\": [\"$PARAM_ARN/prod\", \"$PARAM_ARN/staging\", \"$PARAM_ARN/prod/*\", \"$PARAM_ARN/staging/*\",
-        \"$PARAM_ARN/duckdns/app\", \"$PARAM_ARN/duckdns/token\"]}
+        \"$PARAM_ARN/duckdns/app\", \"$PARAM_ARN/duckdns/token\"]},
+    {\"Sid\": \"DiskAlerts\", \"Effect\": \"Allow\", \"Action\": \"sns:Publish\", \"Resource\": \"$TOPIC_ARN\"}
   ]
 }"
 log "Policy set on ${PROJECT}-app-role"

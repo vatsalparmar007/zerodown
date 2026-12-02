@@ -734,3 +734,150 @@ added at the bottom; changed decisions are marked **Superseded by #N** rather th
   already uses.
 - **Risk while this lasts:** anything done on staging (sign-ups, test transactions) lands in the real
   data. The automated staging tests only read pages (#61), so the pipeline itself does not write data.
+
+## 77. Database backups run as a scheduled Lambda, not on a server
+- **Date:** 2026-12-01 · **Phase:** 6
+- **Decision:** A small Node.js 22 Lambda function, `zerodown-db-backup` (arm64, 256 MB, 5-minute
+  timeout), is started every day at 02:00 India time by EventBridge Scheduler. It reads
+  `DATABASE_URL` from SSM Parameter Store and writes the backup to
+  `s3://<backup bucket>/db-backups/<YYYY-MM-DD>/`.
+- **Why:** The EC2 servers are stopped most of the time (#16) to keep the bill near $5, so a cron job
+  on a server would simply not run on most days. A Lambda runs whether or not any server is up, takes a
+  few seconds a day and stays inside the free tier. EventBridge Scheduler (not the older EventBridge
+  rules) is used because it understands time zones, so "02:00 IST" is written as is instead of being
+  converted to UTC by hand.
+- **Why not mongodump:** the official `mongodump` tool is a separate binary that would have to be
+  packed into a Lambda layer or a container image. The MongoDB Node.js driver is already what the app
+  uses and does the job in about 100 lines.
+- **Format:** one gzipped file per collection, one document per line in canonical Extended JSON
+  (keeps types such as ObjectId and Date exact), plus `manifest.json` with each collection's document
+  count and index definitions. The function only reads from the database.
+- **Permissions:** its role may read only `/zerodown/prod/DATABASE_URL` (and decrypt it with the
+  default SSM key) and write only under `db-backups/` in the bucket.
+- **Fix during setup:** the first test run failed with "Named export 'EJSON' not found": the
+  `mongodb` package is CommonJS, so it is now imported as a default import
+  (`import mongodb from "mongodb"; const { MongoClient, EJSON } = mongodb;`), in the restore script too.
+- **Result (2026-12-01): blocked, not by the code.** The function now starts, but the database host in
+  `/zerodown/prod/DATABASE_URL` (`cluster0.8ezolrj.mongodb.net`) does not exist in DNS: public DNS
+  answers NXDOMAIN, from CloudShell and from Lambda alike. The Atlas cluster has been deleted, or the
+  connection string is wrong, which also means the deployed app cannot reach its database right now.
+  The `db-backup-failed` alarm went off as designed. Next step: Vatsal checks Atlas, then re-enters
+  the correct `DATABASE_URL` with `infra/secrets.sh` (prod and staging, #76) and the backup is tested
+  again.
+
+## 78. A backup only counts once a restore has been tested
+- **Date:** 2026-12-01 · **Phase:** 6
+- **Decision:** `ops/db-restore.mjs` (run from CloudShell) restores a chosen day's backup into a
+  database name you give it, recreates the indexes and compares document counts with the manifest
+  (PASS/FAIL). It refuses to write into the database the app uses or into a database that already
+  has data. With `--drop-after-check` it deletes the test database afterwards.
+- **Why:** An untested backup is a hope, not a backup. Restoring into a temporary database on the
+  same Atlas cluster (`finimperium-restore-test`, Vatsal's choice) proves the files are complete
+  without touching real data, and dropping it afterwards keeps the free cluster's storage clean.
+- **Result (2026-12-01):** not run yet. It needs a successful backup first (#77).
+
+## 79. Database backups are kept for 30 days
+- **Date:** 2026-12-01 · **Phase:** 6
+- **Decision:** The S3 lifecycle rule for `db-backups/` was changed from 7 to 30 days (Vatsal's
+  choice). `jenkins-backups/` keeps its existing rule.
+- **Why:** 30 daily copies give a month to notice a mistake (for example data deleted by accident),
+  and the app's database is small, so 30 gzipped copies cost a fraction of a cent per month.
+
+## 80. Uptime check every 15 minutes from a Lambda
+- **Date:** 2026-12-01 · **Phase:** 6
+- **Decision:** `zerodown-uptime` (128 MB) runs every 15 minutes. It calls `/api/health` on the
+  always-on Lambda link and expects `status: "ok"` within 25 seconds. If the app server is running,
+  it checks `https://<app name>.duckdns.org/api/health` too. A failed check throws an error.
+- **Why:** The always-on link is the URL recruiters open, so it should be watched all the time. The
+  app server is checked only while it is running, so a server stopped on purpose does not raise false
+  alarms. 15 minutes (about 2,900 runs a month) stays well inside the Lambda free tier; every minute
+  would add noise without adding much for a portfolio project.
+- **Why not CloudWatch Synthetics or Route 53 health checks:** both cost money per check (Synthetics
+  about $0.0012 per run, about $3.50 a month at this rate), which would blow the $5 target.
+- **Result (2026-12-01):** manual run returned both checks healthy: the always-on link (`010ed97`,
+  1.6 s including a cold start) and the app server (`010ed97`, 0.6 s).
+
+## 81. Servers left running are stopped automatically at 01:00
+- **Date:** 2026-12-01 · **Phase:** 6
+- **Decision:** `zerodown-autostop` runs every night at 01:00 India time (Vatsal's choice). It stops
+  every running EC2 instance tagged `Project=zerodown` and sends an email listing what it stopped.
+  It never terminates anything, and its role may stop only instances carrying that tag.
+- **Why:** The biggest risk to the $5 budget is forgetting a server overnight (the three servers cost
+  roughly $1.20 a day together). This caps a mistake at one evening; the daily budget alert (#24) only reports
+  the cost afterwards, this prevents it. The email also tells Vatsal it
+  happened, so a stopped server is never a surprise. Jenkins backs itself up on shutdown (#85), so
+  being stopped this way loses nothing.
+- **Result (2026-12-01):** a manual run stopped all three servers and listed them; the Jenkins
+  server wrote its shutdown backup on the way down (#85).
+
+## 82. Every server reports a filling disk, and its logs are capped
+- **Date:** 2026-12-01 · **Phase:** 6
+- **Decision:** `deploy/ops-setup.sh` (sent to each server through SSM Run Command by
+  `infra/11-ops.sh`) caps the systemd journal at 200 MB and installs an hourly timer that emails
+  (SNS) when the root disk is 80 % full or more, at most once a day per server.
+- **Why:** The servers have small disks (8 GB app server). A full disk breaks Docker pulls, builds and
+  even SSH/SSM, and it happens silently. 80 % leaves time to react. The script sends the alert itself,
+  so no CloudWatch agent (and no custom-metric charges) is needed.
+- **Why systemd timers, not cron:** Amazon Linux 2023 does not ship cron by default, and timers log to
+  the journal and catch up after the server was stopped (`OnBootSec`).
+
+## 83. The app server cleans up old containers and images daily
+- **Date:** 2026-12-01 · **Phase:** 6
+- **Decision:** A daily timer on the app server removes stopped containers and unused images older
+  than 7 days (`--filter until=168h`).
+- **Why:** Deploys already remove images no container uses (#52), but the old colour is only stopped,
+  not removed (#46), and manual tests or failed deploys leave containers and images behind. This
+  catches what the deploy script does not, on the 8 GB disk. Rollbacks pull from ECR (#47), so
+  nothing needed is lost.
+
+## 84. The build agent keeps a warm build cache, but not an endless one
+- **Date:** 2026-12-01 · **Phase:** 6
+- **Decision:** A daily timer on the agent runs `docker builder prune --keep-storage 5GB`, removes
+  unused images, and deletes workspace folders not touched for 14 days (branches that were deleted).
+- **Why:** The Docker build cache is what makes repeat builds fast, so it is trimmed to 5 GB instead
+  of wiped.
+  Workspaces of deleted branches are never cleaned by Jenkins itself.
+
+## 85. Jenkins is backed up to S3 every 6 hours and whenever the server stops
+- **Date:** 2026-12-01 · **Phase:** 6
+- **Decision:** On the Jenkins server, a timer packs `/var/lib/jenkins` into a `.tar.gz` and uploads
+  it to `s3://<backup bucket>/jenkins-backups/` 15 minutes after boot and then every 6 hours. A
+  second unit runs the same backup when the server shuts down, so a stop (manual or #81) always leaves
+  a fresh copy. Workspaces, caches, logs, the Jenkins `.war`, unpacked plugin files and fingerprints
+  are left out (they are rebuilt automatically), which keeps the archive small.
+  `infra/jenkins-backup-check.sh` downloads the newest backup and checks that the important files are
+  inside it (main config, credentials and the key that decrypts them, the FinImperium job, the agent
+  node and its SSH key).
+- **Why:** Everything that took time to set up (jobs, credentials, the agent connection, plugins list)
+  lives in that folder. With a backup, losing the server costs minutes, not an afternoon. The archive
+  contains encrypted credentials together with their key, so the bucket stays private and encrypted
+  (#11) and only the Jenkins role may write there.
+- **Result (2026-12-01):** a manual backup (72 MB, 337 files, 92 plugins) passed
+  `jenkins-backup-check.sh`; stopping the server produced a second backup automatically. All timers
+  (cleanup, disk check, and on Jenkins the backup and its shutdown unit) are active on the three servers.
+
+## 86. Alerts go to one email through SNS, from six CloudWatch alarms
+- **Date:** 2026-12-01 · **Phase:** 6
+- **Decision:** One SNS topic, `zerodown-alerts`, emails `parmarvatsal75@gmail.com` (Vatsal's choice;
+  the subscription must be confirmed once from the email). Six CloudWatch alarms send to it, both when
+  they go off and when they recover:
+  `db-backup-failed`, `db-backup-missing` (no run in 24 h; replaced by `db-backup-not-succeeded`, #87), `site-down` (two failed uptime checks in a
+  row, so one slow cold start does not wake anyone), `uptime-not-running`, `live-link-errors` (5 or
+  more errors in 5 minutes on the always-on link) and `autostop-failed`. The servers' disk alerts and
+  the auto-stop note use the same topic. Lambda logs are kept for 14 days.
+- **Why:** Email is free for SNS at this volume, and one topic means one place to change the address.
+  The "missing" alarms catch the quiet failure where a schedule stops firing, which an error alarm
+  alone never notices. Ten CloudWatch alarms are free, so six cost nothing.
+
+## 87. Backup alarms look at a whole day, and one counts successful backups
+- **Date:** 2026-12-02 · **Phase:** 6
+- **What happened:** the first night, `db-backup-failed` (1-hour window) went to ALARM after each failed
+  run and back to OK an hour later, sending "OK" emails at 01:55 and 05:04 while no backup had actually
+  succeeded. `db-backup-missing` stayed OK because it only counted runs, and failed runs still count.
+- **Decision:** `db-backup-failed` now looks at 24 hours, so one failure gives one ALARM email and the
+  alarm stays in ALARM until a full day passes without errors. `db-backup-missing` is replaced by
+  `db-backup-not-succeeded`, a metric-math alarm on runs minus failed runs over 24 hours (missing data
+  counts as zero, so a schedule that stops firing also trips it). It returns to OK only after a backup
+  really succeeds. Still six alarms, still free.
+- **Why:** an "OK" email should mean the data is safe. For a daily job, an hourly window measures the
+  wrong thing.

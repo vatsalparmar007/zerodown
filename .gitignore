@@ -8,3 +8,7 @@
 .DS_Store
 Thumbs.db
 .vscode/
+
+# Node.js dependencies (installed from ops/package-lock.json when needed)
+node_modules/
+*.zip

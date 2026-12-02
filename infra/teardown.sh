@@ -33,6 +33,24 @@ if aws ecr describe-repositories --repository-names "$ECR_REPO" >/dev/null 2>&1;
   log "Deleted ECR repository $ECR_REPO"
 fi
 
+# --- Operations (Phase 6): schedules, alarms, functions, alert topic ---
+for n in db-backup uptime autostop; do
+  aws scheduler delete-schedule --name "${PROJECT}-$n" 2>/dev/null && log "Deleted schedule ${PROJECT}-$n" || true
+  if aws lambda get-function --function-name "${PROJECT}-$n" >/dev/null 2>&1; then
+    aws lambda delete-function --function-name "${PROJECT}-$n"
+    log "Deleted Lambda function ${PROJECT}-$n"
+  fi
+  aws logs delete-log-group --log-group-name "/aws/lambda/${PROJECT}-$n" 2>/dev/null || true
+done
+alarms=$(aws cloudwatch describe-alarms --alarm-name-prefix "${PROJECT}-" --query 'MetricAlarms[].AlarmName' --output text | clean)
+if [[ -n "$alarms" ]]; then
+  # shellcheck disable=SC2086  # one argument per alarm name
+  aws cloudwatch delete-alarms --alarm-names $alarms
+  log "Deleted alarms: $alarms"
+fi
+TOPIC_ARN="arn:aws:sns:${REGION}:${ACCOUNT_ID}:${PROJECT}-alerts"
+aws sns delete-topic --topic-arn "$TOPIC_ARN" 2>/dev/null && log "Deleted SNS topic ${PROJECT}-alerts" || true
+
 # --- Lambda live link (Phase 5) ---
 if aws lambda get-function --function-name "${PROJECT}-web" >/dev/null 2>&1; then
   aws lambda delete-function --function-name "${PROJECT}-web"
@@ -81,6 +99,7 @@ delete_role() { # $1 = role name (instance profile has the same name)
 delete_role "${PROJECT}-ci-role"
 delete_role "${PROJECT}-app-role"
 delete_role "${PROJECT}-lambda-role"
+for r in backup uptime autostop scheduler; do delete_role "${PROJECT}-$r-role"; done
 
 # --- Security groups: app refers to agent, agent refers to jenkins, so delete in that order ---
 for name in app agent jenkins; do

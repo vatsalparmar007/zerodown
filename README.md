@@ -163,3 +163,32 @@ reachable through HTTPS (`zerodown-ci.duckdns.org`), and a GitHub webhook starts
 | Approve production | ″ | a person clicks "Deploy to production" (60 min limit, no agent held) |
 | Deploy to production | ″ | blue-green deploy on port 80, automatic rollback |
 | Update live link | ″ | Lambda version + alias switch, switched back on failure |
+
+## Operations: backups, monitoring, cost guard (Phase 6)
+
+```
+ EventBridge Scheduler (India time)          CloudWatch alarms ──▶ SNS "zerodown-alerts" ──▶ email
+   02:00  ─▶ Lambda db-backup  ─▶ S3 db-backups/<date>/  (30 days)        ▲
+   */15m  ─▶ Lambda uptime     ─▶ always-on link + app server health      │ errors, missed runs
+   01:00  ─▶ Lambda autostop   ─▶ stops any ZeroDown server left running ─┘
+ On each server (systemd timers): disk alert at 80 %, daily Docker cleanup,
+   Jenkins home ─▶ S3 jenkins-backups/ every 6 h and at every shutdown
+```
+
+| Piece | What it does | Cost |
+|---|---|---|
+| `ops/db-backup.mjs` | Exports every collection as gzipped Extended JSON + a manifest (counts, indexes) | free tier |
+| `ops/db-restore.mjs` | Restores a day into a scratch database, checks counts, can drop it again | — |
+| `ops/uptime.mjs` | `/api/health` must say `ok`; skips the EC2 check while the server is stopped on purpose | free tier |
+| `ops/autostop.mjs` | Caps a forgotten server at one evening, emails what it stopped | free tier |
+| `deploy/ops-setup.sh` | Disk alert, journald cap, Docker/build-cache cleanup, Jenkins backups | — |
+| 6 alarms + SNS email | failed backup, no successful backup in 24 h, site down twice in a row, uptime not running, live-link errors, auto-stop failed | free (≤ 10 alarms) |
+
+Set up with `ALERT_EMAIL=you@example.com bash infra/11-ops.sh` (safe to re-run). Every function has its
+own IAM role: the backup can read one parameter and write one S3 prefix; the auto-stop can stop only
+instances tagged `Project=zerodown`.
+
+**Verified on AWS (2026-12-01):** uptime check healthy on both URLs; auto-stop stopped all three
+servers and Jenkins backed itself up on the way down; the newest Jenkins backup (72 MB) passed
+`infra/jenkins-backup-check.sh`. The database backup is waiting on a valid database connection string
+(the configured Atlas host no longer resolves), and its failure alarm fired as intended.

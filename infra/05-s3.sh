@@ -22,7 +22,7 @@ aws s3api put-bucket-encryption --bucket "$BUCKET" --server-side-encryption-conf
 aws s3api put-bucket-lifecycle-configuration --bucket "$BUCKET" --lifecycle-configuration '{
   "Rules": [
     {"ID": "expire-db-backups", "Status": "Enabled",
-     "Filter": {"Prefix": "db-backups/"}, "Expiration": {"Days": 7}},
+     "Filter": {"Prefix": "db-backups/"}, "Expiration": {"Days": 30}},
     {"ID": "expire-jenkins-backups", "Status": "Enabled",
      "Filter": {"Prefix": "jenkins-backups/"}, "Expiration": {"Days": 14}},
     {"ID": "abort-incomplete-uploads", "Status": "Enabled",
@@ -31,4 +31,4 @@ aws s3api put-bucket-lifecycle-configuration --bucket "$BUCKET" --lifecycle-conf
 }' >/dev/null
 
 aws s3api put-bucket-tagging --bucket "$BUCKET" --tagging "TagSet=[{Key=Project,Value=$PROJECT}]"
-log "Bucket ready: public access blocked, encrypted, db-backups kept 7 days, jenkins-backups 14 days"
+log "Bucket ready: public access blocked, encrypted, db-backups kept 30 days, jenkins-backups 14 days"
